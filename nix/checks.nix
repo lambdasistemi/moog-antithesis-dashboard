@@ -1465,7 +1465,7 @@ DRIVER_EOF
     };
 
     reporter-diff = {
-      runtimeInputs = [ pkgs.bash pkgs.jq pkgs.coreutils ];
+      runtimeInputs = [ pkgs.bash pkgs.jq pkgs.coreutils pkgs.gawk ];
       text = ''
         bash tests/reporter-diff.sh
       '';

@@ -4,7 +4,7 @@
 # Lists containers through the Docker Engine API on the unix socket,
 # keeps those whose name matches `moog`, and PATCHes the body of one
 # status issue through the GitHub API. Only bash, curl and jq drive it
-# (plus coreutils byte tools for the log stream); no docker CLI, no shell
+# (plus head and GNU awk for the log stream); no docker CLI, no shell
 # access beyond the socket, raw logs never leave the host, only
 # name/image/status and two integers.
 #
@@ -64,43 +64,39 @@ else
         exit 1
     }
 
-    # Demultiplex one Docker container log window to stdout as text.
-    # Arguments: container id, `since` epoch. The /logs stream is a sequence of
-    # 8-byte-header frames (1 type byte, 3 padding, 4 big-endian size bytes)
-    # framing arbitrary chunks of the text, so headers can split lines; frames
-    # are reassembled here before any line is examined. Everything stays in
-    # memory and pipes: logs never touch disk. Streams over 2 MiB are refused
-    # rather than decoded. Fails on fetch, corrupt or oversize streams.
-    fetch_logs_text() {
-        local id=$1 since=$2 hex payload_hex="" pos len size
-        hex=$(curl -sS --fail --max-time 30 --unix-socket "$DOCKER_SOCKET" \
+    # Bound input to 2 MiB plus one overflow byte. GNU awk reads the
+    # binary window as one record (RS matches only an empty input).
+    # Emit payload chunks without separators so even split lines count
+    # correctly. Only the final count reaches Bash. pipefail propagates
+    # fetch and framing failures, including a truncated last frame.
+    count_logs() {
+        local id=$1 since=$2 metric=$3
+        curl -sS --fail --max-time 30 --unix-socket "$DOCKER_SOCKET" \
             "http://localhost/containers/$id/logs?stdout=1&stderr=1&since=$since" |
-            od -An -tx1 -v | tr -d ' \n') || return 1
-        len=${#hex}
-        if ((len > 4194304)); then
-            return 1
-        fi
-        pos=0
-        while ((pos + 16 <= len)); do
-            size=$((16#${hex:$pos+8:8})) || return 1
-            if ((size < 0 || size > 16777216)); then
-                return 1
-            fi
-            pos=$((pos + 16))
-            if ((size > 0)); then
-                if ((pos + size * 2 > len)); then
-                    break
-                fi
-                payload_hex+=${hex:$pos:$((size * 2))}
-                pos=$((pos + size * 2))
-            fi
-        done
-        if [[ -z $payload_hex ]]; then
-            return 0
-        fi
-        local esc
-        esc=$(printf '%s' "$payload_hex" | fold -w2 | sed 's/^/\\x/' | tr -d '\n') || return 1
-        printf '%b' "$esc"
+            head -c 2097153 |
+            LC_ALL=C gawk -v RS='^$' '
+                BEGIN {
+                    for (i = 0; i < 256; i++) byte[sprintf("%c", i)] = i
+                }
+                {
+                    n = length($0)
+                    if (n > 2097152) exit 1
+                    for (pos = 1; pos <= n; pos += size) {
+                        if (pos + 7 > n || substr($0, pos, 4) !~ /^[\001\002]\000\000\000$/) exit 1
+                        size = 0
+                        for (i = 4; i < 8; i++)
+                            size = size * 256 + byte[substr($0, pos + i, 1)]
+                        pos += 8
+                        if (size > n - pos + 1) exit 1
+                        printf "%s", substr($0, pos, size)
+                    }
+                }
+            ' |
+            LC_ALL=C gawk -v metric="$metric" '
+                metric == "errors" && tolower($0) ~ /error|exception/ { count++ }
+                metric == "published" && /Published result/ { count++ }
+                END { print count + 0 }
+            '
     }
 
     reported_at=$(date -u +%FT%TZ)
@@ -147,27 +143,14 @@ else
             exit 1
         }
         now_epoch=$(date +%s)
-        log6=$(fetch_logs_text "$agent_id" "$((now_epoch - 21600))") || {
+        errors_6h=$(count_logs "$agent_id" "$((now_epoch - 21600))" errors) || {
             echo "reporter: failed to fetch agent logs" >&2
             exit 1
         }
-        errors_6h=0
-        while IFS= read -r line; do
-            lower=${line,,}
-            if [[ $lower == *error* || $lower == *exception* ]]; then
-                errors_6h=$((errors_6h + 1))
-            fi
-        done <<<"$log6"
-        log24=$(fetch_logs_text "$agent_id" "$((now_epoch - 86400))") || {
+        published_24h=$(count_logs "$agent_id" "$((now_epoch - 86400))" published) || {
             echo "reporter: failed to fetch agent logs" >&2
             exit 1
         }
-        published_24h=0
-        while IFS= read -r line; do
-            if [[ $line == *"Published result"* ]]; then
-                published_24h=$((published_24h + 1))
-            fi
-        done <<<"$log24"
         payload=$(jq -n -c --arg role "$ROLE" --arg reported_at "$reported_at" \
             --argjson errors_6h "$errors_6h" --argjson published_24h "$published_24h" \
             --argjson containers "$payload" \
