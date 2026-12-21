@@ -135,7 +135,7 @@ red_check() {
 row_reporter_smoke() {
     ROW=reporter-smoke
     green_check reporter-smoke 1500 || return 1
-    apply_break reporter/report.sh '    while ((pos + 16 <= len)); do' '    while false; do' || return 1
+    apply_break reporter/report.sh 'for (pos = 1; pos <= n; pos += size)' 'for (pos = 1; 0; pos += size)' || return 1
     red=$(red_check reporter-smoke 1500 'agent dry-run counts wrong') || {
         restore_files reporter/report.sh
         return 1

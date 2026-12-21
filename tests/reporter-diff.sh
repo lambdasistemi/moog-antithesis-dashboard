@@ -13,6 +13,7 @@ set -euo pipefail
 if [[ $* == *containers/json* ]]; then
     cat "$FIXTURE_WORK/containers"
 elif [[ $* == *'/logs?'* ]]; then
+    if [[ -f $FIXTURE_WORK/frames ]]; then cat "$FIXTURE_WORK/frames"; exit 0; fi
     printf '\001\000\000\000\000\000\000\006error\n'
     if [[ -f $FIXTURE_WORK/more-errors ]]; then
         printf '\001\000\000\000\000\000\000\006error\n'
@@ -80,6 +81,34 @@ count 9 'agent count change'
 printf 'not-json' >"$REPORT_STATE_FILE"
 report
 count 10 'corrupt state recovered by publication'
+# A line may cross frames and the last line may have no newline.
+printf '\001\000\000\000\000\000\000\003ExC' >"$work/frames"
+printf '\002\000\000\000\000\000\000\020eption\nPublished' >>"$work/frames"
+printf '\001\000\000\000\000\000\000\007 result' >>"$work/frames"
+REPORT_DRY_RUN=1 report | jq -e '.errors_6h == 1 and .published_24h == 1' >/dev/null
+reject_frames() {
+    if report >"$work/out" 2>"$work/err"; then
+        echo 'reporter-diff: accepted invalid log stream' >&2
+        exit 1
+    fi
+    [[ ! -s $work/out && $(cat "$work/err") == 'reporter: failed to fetch agent logs' ]]
+    count 10 'invalid logs must not publish'
+}
+printf '\001' >>"$work/frames"
+reject_frames
+printf '\001\000\000\000\000\000\000\011private' >"$work/frames"
+reject_frames
+# A valid frame exactly at the limit, then a valid one a byte over.
+for size in 0 1; do
+    printf '\001\000\000\000\000\037\377' >"$work/frames"
+    if ((size)); then printf '\371'; else printf '\370'; fi >>"$work/frames"
+    head -c "$((2097152 - 8 + size))" /dev/zero >>"$work/frames"
+    if ((size)); then
+        reject_frames
+    else
+        REPORT_DRY_RUN=1 report | jq -e '.errors_6h == 0 and .published_24h == 0' >/dev/null
+    fi
+done
 # Sampling cadence includes collection time, rather than adding a minute.
 printf '0' >"$work/clock"
 for tool in date sleep cycle; do
